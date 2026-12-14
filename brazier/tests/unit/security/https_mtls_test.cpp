@@ -38,8 +38,8 @@ namespace {
     constexpr int kSocketTimeoutSec = 5;
 
     const std::string kCaCert = "certs/ca.crt";
-    const std::string kServerCert = "certs/server.crt";
-    const std::string kServerKey = "certs/server.key";
+    const std::string kServerCert = "certs/https_server.crt";
+    const std::string kServerKey = "certs/https_server.key";
     const std::string kClientCert = "certs/client.crt";
     const std::string kClientKey = "certs/client.key";
 
