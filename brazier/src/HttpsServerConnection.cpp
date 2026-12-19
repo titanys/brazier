@@ -8,90 +8,11 @@
 
 #include "../include/brazier/HttpsServer.hpp"
 
-net::awaitable<void> brazier::HttpsServer::accept_and_dispatch(tcp::acceptor& acceptor, int worker_begin)
-{
-    const int worker_count = static_cast<int>(io_contexts_.size()) - worker_begin;
-    int next = 0;
 
-    for (;;) {
-        if (shutting_down_.load(std::memory_order_acquire))
-            co_return;
-
-        auto& worker = *io_contexts_[worker_begin + next];
-        next = (next + 1) % worker_count;
-
-        tcp::socket socket(worker);
-        beast::error_code ec;
-
-        co_await acceptor.async_accept(socket, net::redirect_error(net::use_awaitable, ec));
-
-        if (ec) {
-            if (ec == net::error::operation_aborted ||
-                shutting_down_.load(std::memory_order_acquire)) {
-
-                co_return;
-            }
-
-            Logger::log("Accept error: " + ec.message(), "ERROR");
-
-            continue;
-        }
-
-        const int prev = connection_count_.fetch_add(1, std::memory_order_acq_rel);
-
-        if (prev >= max_connections_) {
-            connection_count_.fetch_sub(1, std::memory_order_acq_rel);
-
-            Logger::log("Connection limit reached (" + std::to_string(prev) + "/" + std::to_string(max_connections_) + "), rejecting", "WARNING");
-
-            boost::system::error_code ignore;
-            socket.close(ignore);
-
-            continue;
-        }
-
-        net::co_spawn(worker, handle_connection(std::move(socket)), net::detached);
-    }
-}
-
-net::awaitable<void> brazier::HttpsServer::accept_loop(
-    tcp::acceptor& acceptor)
-{
-    for (;;) {
-        if (shutting_down_.load(std::memory_order_acquire))
-            co_return;
-
-        beast::error_code ec;
-        tcp::socket socket = co_await acceptor.async_accept(net::redirect_error(net::use_awaitable, ec));
-
-        if (ec) {
-            if (ec == net::error::operation_aborted || shutting_down_.load(std::memory_order_acquire))
-                co_return;
-
-            Logger::log("Accept error: " + ec.message(), "ERROR");
-
-            continue;
-        }
-
-        const int prev = connection_count_.fetch_add(1, std::memory_order_acq_rel);
-        if (prev >= max_connections_) {
-            connection_count_.fetch_sub(1, std::memory_order_acq_rel);
-
-            Logger::log("Connection limit reached (" + std::to_string(prev) + "/" + std::to_string(max_connections_) + "), rejecting", "WARNING");
-
-            boost::system::error_code ignore;
-            socket.close(ignore);
-
-            continue;
-        }
-
-        net::co_spawn(acceptor.get_executor(), handle_connection(std::move(socket)), net::detached);
-    }
-}
 
 net::awaitable<void> brazier::HttpsServer::handle_connection(tcp::socket socket)
 {
-    ConnectionGuard guard(*this);
+    ConnectionSlotGuard guard(connection_count_,shutdown_mutex_,shutdown_cv_);
 
     try {
         socket.set_option(tcp::no_delay(true));

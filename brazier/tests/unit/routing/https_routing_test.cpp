@@ -185,7 +185,7 @@ class HttpsRoutingTest : public ::testing::Test {
 protected:
     static void SetUpTestSuite() {
         if (g_test_https_server) {
-            g_test_https_server->setRouter(BuildHttpsRoutingTestRouter());
+           g_test_https_server->setRouter(BuildHttpsRoutingTestRouter());
         }
     }
 

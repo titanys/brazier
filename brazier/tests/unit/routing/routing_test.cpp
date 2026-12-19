@@ -67,7 +67,7 @@ public:
 
         co_return;
     }
-};
+};  
 
 class RouterIsolationController : public brazier::Controller {
 public:
@@ -202,25 +202,25 @@ TEST_F(RoutingTest, IsolatesRoutesAcrossServerInstances) {
     isolated_routes << R(GET, "/isolated", controller, isolated);
 
     struct ServerGuard {
-        std::shared_ptr<brazier::HttpServer> HttpServer;
+        std::shared_ptr<brazier::HttpServer> http_server;
         std::thread thread;
 
         ~ServerGuard() {
-            if (server)
-                server->stop();
+            if (http_server)
+                http_server->stop();
 
             if (thread.joinable())
                 thread.join();
         }
     } 
     
-    guard{ std::make_shared<brazier::Server>("127.0.0.1", isolated_port, std::move(isolated_routes)), {} };
+    guard{ std::make_shared<brazier::HttpServer>("127.0.0.1", isolated_port, std::move(isolated_routes)), {} };
 
-    ASSERT_TRUE(guard.server->initialize());
+    ASSERT_TRUE(guard.http_server->initialize());
 
-    guard.thread = std::thread([server = guard.server] {
+    guard.thread = std::thread([http_server = guard.http_server] {
         try {
-            server->run();
+            http_server->run();
         }
         catch (const std::exception& e) {
             brazier::Logger::log("Isolated HTTP test server error: " + std::string(e.what()), "ERROR");

@@ -8,237 +8,182 @@
 
 #include "../include/brazier/HttpsServer.hpp"
 
-brazier::HttpsServer::HttpsServer(
-    const std::string& host,
-    unsigned short port
-)
-    : HttpServer(host, port, false)
-{
-}
+namespace brazier {
 
-brazier::HttpsServer::HttpsServer(
-    const std::string& host,
-    unsigned short port,
-    const TlsConfig& tls
-)
-    : HttpServer(host, port, false),
-    tls_(tls),
-    tls_config_from_user_(true)
-{
-}
+    HttpsServer::HttpsServer(const std::string& host, unsigned short port): HttpServer(host, static_cast<std::uint16_t>(port)) {}
 
-void brazier::HttpsServer::open_listeners() {
-    const tcp::endpoint endpoint(net::ip::make_address(host_), port_);
-    std::size_t count = platform::has_reuse_port() ? io_contexts_.size() : 1;
+    HttpsServer::HttpsServer(const std::string& host, unsigned short port, const TlsConfig& tls): HttpServer(host, static_cast<std::uint16_t>(port)), tls_(tls), tls_config_from_user_(true) {}
 
-    for (;;) {
-        try {
-            auto address = endpoint;
-            std::vector<std::unique_ptr<tcp::acceptor>> listeners;
+    HttpsServer::HttpsServer( const std::string& host, unsigned short port, Router routes) : HttpServer(host, static_cast<std::uint16_t>(port), std::move(routes)) {}
 
-            for (std::size_t i = 0; i < count; ++i) {
-                auto acc = std::make_unique<tcp::acceptor>(*io_contexts_[i]);
+    HttpsServer::HttpsServer(const std::string& host,unsigned short port, Router routes,const TlsConfig& tls) : HttpServer(host, static_cast<std::uint16_t>(port), std::move(routes)), tls_(tls), tls_config_from_user_(true) {}
 
-                acc->open(address.protocol());
-                acc->set_option(tcp::acceptor::reuse_address(true));
+    bool HttpsServer::initialize()
+    {
+        if (!HttpServer::initialize())
+            return false;
 
-                const auto fd = static_cast<platform::NativeSocket>(acc->native_handle());
-
-                if (count > 1 && !platform::set_reuse_port(fd))
-                    throw std::runtime_error("SO_REUSEPORT failed on worker " + std::to_string(i));
-
-                if (platform::has_defer_accept() && !platform::set_defer_accept(fd, 1))
-                    Logger::log("TCP_DEFER_ACCEPT failed", "WARNING");
-
-                acc->bind(address);
-                acc->listen();
-
-                if (address.port() == 0)
-                    address = acc->local_endpoint();
-
-                listeners.push_back(std::move(acc));
-            }
-
-            acceptors_ = std::move(listeners);
-
-            return;
-
-        } catch (const std::runtime_error& e) {
-            if (count == 1)
-                throw;
-
-            Logger::log("Falling back to round-robin: " + std::string(e.what()), "WARNING");
-
-            count = 1;
-        }
-    }
-}
-
-bool brazier::HttpsServer::initialize() {
-    try {
-        Logger::init("debug.log");
-        Logger::registerSignalHandlers();
-
-        json drivers = ConfigManager::getGlobal().getJson("filesystem.drivers");
-
-        for (auto& [name, cfg] : drivers.items()) {
-            if (name == "default")
-                continue;
-
-            auto driver = std::make_shared<brazier::FileDriver>();
-            driver->setRootPath(cfg.value("root", "./"));
-            driver->initAsync();
-
-            StorageManager::getInstance().registerDriver(name, driver);
-        }
-
-        std::string def = ConfigManager::getGlobal().getNested<std::string>("filesystem.default", "local");
-
-        if (StorageManager::getInstance().hasDriver(def)) {
-            StorageManager::getInstance().setDefaultDriver(def);
-        }
-
-        load_common_config_from_global();
-        load_tls_config_from_global();
-        load_limits_from_config();
-
-        ssl_ctx_ = std::make_shared<ssl::context>(ssl::context::tls_server);
-        configure_tls();
-
-        const int io_count = platform::get_thread_count();
-
-        io_contexts_.reserve(io_count);
-        work_guards_.reserve(io_count);
-
-        for (int i = 0; i < io_count; ++i) {
-            auto io = std::make_unique<net::io_context>();
-
-            work_guards_.push_back(std::make_unique<net::executor_work_guard<net::io_context::executor_type>>(io->get_executor()));
-            io_contexts_.push_back(std::move(io));
-        }
-
-        open_listeners();
-
-        const bool split_accept = acceptors_.size() == 1;
-
-        initializeConnections();
-
-        Logger::log("HTTPS server initialized on " + host_ + ":" + std::to_string(port_) + " [TLS, io_contexts=" + std::to_string(io_count) + ", acceptors=" +
-                    std::to_string(acceptors_.size()) + ", dispatch=" + (split_accept ? "round-robin" : "SO_REUSEPORT") + ", SO_REUSEPORT=" +
-                    (split_accept ? "no" : "yes") + ", TCP_DEFER_ACCEPT=" + (platform::has_defer_accept() ? "yes" : "no") + "]", "SUCCESS");
-
+        Logger::log("HTTPS server initialized on " +host_ + ":" + std::to_string(port_) + " [TLS]","SUCCESS");
         return true;
     }
-    catch (const std::exception& e) {
-        Logger::log("HTTPS initialization failed: " + std::string(e.what()), "ERROR");
 
-        return false;
+
+    void HttpsServer::prepare_protocol()
+    {
+        load_tls_config_from_global();
+
+        ssl_ctx_ = std::make_shared<ssl::context>(ssl::context::tls_server);
+
+        configure_tls();
+
+        load_common_config_from_global();
+
+        load_limits_from_config();
     }
-}
 
-void brazier::HttpsServer::run() {
-    try {
-        const int io_count = static_cast<int>(io_contexts_.size());
-        const bool split_accept = acceptors_.size() == 1;
+    const char* HttpsServer::protocol_name() const noexcept
+    {
+        return "HTTPS";
+    }
 
-        if (split_accept) {
-            net::co_spawn(*io_contexts_[0], accept_and_dispatch(*acceptors_[0], 0), net::detached);
+    int HttpsServer::compute_max_body_size(int ram_mb, std::uint64_t max_conn) {
+        constexpr int kBodyRamBudgetPct = 25;
+        constexpr int kMinBody = 64 * 1024;
+        constexpr int kMaxBodyCap = 16 * 1024 * 1024;
+
+        if (max_conn == 0)
+            max_conn = 1;
+
+        const std::int64_t ram_bytes = static_cast<std::int64_t>(ram_mb) * 1024 * 1024;
+        const std::int64_t budget = ram_bytes * kBodyRamBudgetPct / 100;
+        const std::int64_t per_conn = budget / static_cast<std::int64_t>(max_conn);
+
+        if (per_conn < kMinBody)
+            return kMinBody;
+
+        if (per_conn > kMaxBodyCap)
+            return kMaxBodyCap;
+
+        return static_cast<int>(per_conn);
+    }
+
+    int HttpsServer::compute_max_header_size(int ram_mb, std::uint64_t max_conn) {
+        constexpr int kHeaderRamBudgetPct = 1;
+        constexpr int kMinHeader = 4 * 1024;
+        constexpr int kMaxHeaderCap = 32 * 1024;
+
+        if (max_conn == 0)
+            max_conn = 1;
+
+        const std::int64_t ram_bytes = static_cast<std::int64_t>(ram_mb) * 1024 * 1024;
+        const std::int64_t budget = ram_bytes * kHeaderRamBudgetPct / 100;
+        const std::int64_t per_conn = budget / static_cast<std::int64_t>(max_conn);
+
+        if (per_conn < kMinHeader)
+            return kMinHeader;
+
+        if (per_conn > kMaxHeaderCap)
+            return kMaxHeaderCap;
+
+        return static_cast<int>(per_conn);
+    }
+
+
+
+    void HttpsServer::load_common_config_from_global() {
+
+        keep_alive_timeout_ = std::chrono::seconds(config.get("protocol.keep_alive_timeout", 60));
+        server_name_ = config.get("protocol.server_name", std::string("brazier"));
+        hsts_enabled_ = config.get("https_server.hsts.enabled", true);
+        hsts_header_ = config.get("https_server.hsts.header", std::string("max-age=31536000"));
+
+        static_headers_.clear();
+        static_headers_ += "Server: " + server_name_ + "\r\n";
+
+        if (hsts_enabled_)
+            static_headers_ += "Strict-Transport-Security: " + hsts_header_ + "\r\n";
+        
+    }
+
+    void HttpsServer::load_tls_config_from_global() {
+        if (tls_config_from_user_)
+            return;
+
+        tls_.cert_pem = config.get("https_server.tls.cert_pem", std::string(""));
+        tls_.key_pem = config.get("https_server.tls.key_pem", std::string(""));
+        tls_.cert_file = config.get("https_server.tls.cert_file", std::string("server.crt"));
+        tls_.key_file = config.get("https_server.tls.key_file", std::string("server.key"));
+        tls_.ca_file = config.get("https_server.tls.ca_file", std::string(""));
+        tls_.handshake_timeout = std::chrono::seconds(config.get("https_server.tls.handshake_timeout", 15));
+
+        tls_.conf.clear();
+        try {
+            json conf = config.getJson("https_server.tls.conf");
+
+            if (conf.is_array()) {
+                for (const auto& item : conf) {
+                    if (!item.is_array() || item.empty() || item.size() > 2) {
+                        throw std::runtime_error("https_server.tls.conf: each entry must be [command] or [command, value]");
+                    }
+
+                    std::string cmd = item[0].get<std::string>();
+                    std::string val = item.size() > 1 ? item[1].get<std::string>() : "";
+
+                    tls_.conf.emplace_back(std::move(cmd), std::move(val));
+                }
+            }
+        }
+        catch (const std::exception& e) {
+            Logger::log("https_server.tls.conf not loaded: " + std::string(e.what()), "WARNING");
+        }
+    }
+
+    void HttpsServer::load_limits_from_config() {
+        const int ram_mb = platform::get_system_memory_mb();
+
+        const int testing_conn = config.get("protocol.max_connections_testing", 0);
+        const int testing_body = config.get("protocol.max_body_size_testing", 0);
+        const int testing_hdr = config.get("protocol.max_header_size_testing", 0);
+
+        const bool testing_mode = testing_conn > 0 || testing_body > 0 || testing_hdr > 0;
+
+        if (testing_conn > 0) {
+            max_connections_ = testing_conn;
+        }
+        else if (int value = config.get("protocol.max_connections", 0); value > 0) {
+            max_connections_ = value;
         }
         else {
-            for (int i = 0; i < io_count; ++i)
-                net::co_spawn(*io_contexts_[i], accept_loop(*acceptors_[i]), net::detached);
+            const int fd_limit = platform::get_fd_limit();
+            max_connections_ = fd_limit * 8 / 10;
         }
 
-        Logger::log("Starting " + std::to_string(io_count) + " io_context(s) over " + std::to_string(io_count) + " thread(s), dispatch=" + (split_accept ? "round-robin" : "SO_REUSEPORT"), "INFO");
-
-        for (auto& io : io_contexts_) {
-            threads_.emplace_back([io_ptr = io.get()] {
-                Engine::init(*io_ptr);
-
-                for (;;) {
-                    try {
-                        io_ptr->run();
-
-                        return;
-                    }
-                    catch (const std::exception& e) {
-                        Logger::log("HTTPS handler exception: " + std::string(e.what()), "ERROR");
-                    }
-                    catch (...) {
-                        Logger::log("Unknown HTTPS handler exception", "ERROR");
-                    }
-                }
-            });
+        if (testing_body > 0) {
+            max_body_size_ = testing_body;
+        }
+        else if (int value = ConfigManager::getGlobal().get("protocol.max_body_size", 0); value > 0) {
+            max_body_size_ = value;
+        }
+        else {
+            max_body_size_ = compute_max_body_size(ram_mb, max_connections_);
         }
 
-        stats_thread_ = std::thread([this] {
-            std::unique_lock<std::mutex> lock(stats_mutex_);
-            while (!shutting_down_.load(std::memory_order_acquire)) {
-                const bool woke = stats_cv_.wait_for(lock,std::chrono::seconds(10), [this] { return shutting_down_.load(std::memory_order_acquire); });
+        if (testing_hdr > 0) {
+            max_header_size_ = testing_hdr;
+        }
+        else if (int value = ConfigManager::getGlobal().get("protocol.max_header_size", 0); value > 0) {
+            max_header_size_ = value;
+        }
+        else {
+            max_header_size_ = compute_max_header_size(ram_mb, max_connections_);
+        }
 
-                if (woke)
-                    break;
-
-                lock.unlock();
-
-                Logger::log("HTTPS STATS - Active connections: " + std::to_string(connection_count_.load()) + ", Total requests: " + std::to_string(total_requests_.load()), "INFO");
-                
-                lock.lock();
-            }
-            });
-
-        for (auto& t : threads_)
-            if (t.joinable())
-                t.join();
-
-        if (stats_thread_.joinable())
-            stats_thread_.join();
-
-        Logger::log("HTTPS server stopped", "INFO");
-    }
-    catch (const std::exception& e) {
-        Logger::log("HTTPS server run failed: " + std::string(e.what()), "ERROR");
-
-        throw;
-    }
-}
-
-void brazier::HttpsServer::stop() {
-    Logger::log("HTTPS server stopping (graceful)...", "INFO");
-
-    {
-        std::lock_guard<std::mutex> lock(stats_mutex_);
-        shutting_down_.store(true, std::memory_order_release);
-    }
-    stats_cv_.notify_all();
-
-    for (auto& acc : acceptors_) {
-        boost::system::error_code ignore;
-        acc->close(ignore);
+        Logger::log(std::string(testing_mode ? "[TESTING] " : "") +
+            "Final HTTPS limits: max_connections=" + std::to_string(max_connections_) +
+            ", max_body=" + std::to_string(max_body_size_ / 1024) + "KB" +
+            ", max_header=" + std::to_string(max_header_size_ / 1024) + "KB" +
+            " (RAM=" + std::to_string(ram_mb) + "MB)",
+            testing_mode ? "WARNING" : "INFO");
     }
 
-    for (auto& wg : work_guards_) wg->reset();
-
-    {
-        std::unique_lock<std::mutex> lock(shutdown_mutex_);
-        const bool drained = shutdown_cv_.wait_for(lock, std::chrono::seconds(10), [this] { return connection_count_.load(std::memory_order_acquire) == 0;});
-
-        if (!drained)
-            Logger::log("Graceful shutdown timeout: " + std::to_string(connection_count_.load()) + " connections still active, forcing stop", "WARNING");
-    }
-
-    for (auto& io : io_contexts_) io->stop();
-
-    Logger::log("HTTPS server stop() signaled", "INFO");
-}
-
-unsigned short brazier::HttpsServer::getPort() const { return port_; }
-const std::string& brazier::HttpsServer::getHost() const { return host_; }
-
-void brazier::HttpsServer::release_connection() {
-    if (connection_count_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        std::lock_guard<std::mutex> lock(shutdown_mutex_);
-
-        shutdown_cv_.notify_all();
-    }
-}
+} 
